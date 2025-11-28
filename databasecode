@@ -1,0 +1,817 @@
+"""
+신성범의원실 통합데이터파일 자동화 업데이트 스크립트 v2.1
+- 중복된 사람의 소분류를 병합
+- 같은 사람이 여러 단체에 속한 경우 모든 소분류 보존
+- 디버깅 모드 추가
+- 이미 처리된 파일 중복 업로드 방지
+- ⭐ 자택주소 매핑 문제 수정
+- ⭐ 소분류 추출 로직 개선
+"""
+
+import pandas as pd
+import numpy as np
+import os
+import re
+import shutil
+import hashlib
+from pathlib import Path
+from datetime import datetime
+import warnings
+import logging
+from collections import Counter
+import json
+
+warnings.filterwarnings('ignore')
+
+# ==================== 수정 필요한 설정 부분(파일 경로 설정) ====================
+DATA_FILES_PATH = r"C:\Users\assembly\Desktop\25-11-산청명단전체(이문영)"
+MASTER_FILE_PATH = r"C:\Users\assembly\Desktop\통합 문서3.xlsx"
+OUTPUT_FILE_PATH = r"C:\Users\assembly\Desktop\통합 문서3.xlsx"
+BACKUP_FOLDER = r"C:\Users\assembly\Desktop\backup"
+LOG_FOLDER = r"C:\Users\assembly\Desktop\logs"
+PROCESSED_FILES_LOG = r"C:\Users\assembly\Desktop\logs\processed_files.json"
+
+# ⭐ 디버깅 모드 설정 (True: 상세 출력, False: 간략 출력)
+DEBUG_MODE = True
+
+BATCH_SIZE = 60
+VALID_DISTRICTS = ['거창', '산청', '합천', '함양']
+
+# ==================== 컬럼 매핑 설정 ====================
+# 왼쪽: 원본 파일에서 사용될 수 있는 컬럼명들
+# 오른쪽: 통합파일의 표준 컬럼명
+COLUMN_MAPPING = {
+    # 고유번호 관련
+    '고유번호': '고유번호', '번호': '고유번호', 'ID': '고유번호', 'id': '고유번호',
+    'No': '고유번호', 'NO': '고유번호', 'no': '고유번호', '일련번호': '고유번호',
+    '순번': '고유번호', 
+    
+    # 이름 관련
+    '이름': '이름', '성명': '이름', '대표자': '이름', '대표': '이름', 
+    '대표자명': '이름', '회원명': '이름', '회원성명': '이름', '성함': '이름',
+    '조합원명': '이름', '농업인명': '이름', '대표자성명': '이름',
+    
+    # 전화번호 관련
+    '전화번호': '전화번호', '연락처': '전화번호', '휴대폰': '전화번호', 
+    '핸드폰': '전화번호', '전화': '전화번호', '휴대전화': '전화번호', 
+    '휴대폰번호': '전화번호', '핸드폰번호': '전화번호', '휴대폰1': '전화번호',
+    'HP': '전화번호', 'hp': '전화번호', '폰번호': '전화번호', '연락처1': '전화번호',
+    '대표전화': '전화번호', '휴대번호': '전화번호',
+    
+    # 생년월일 관련
+    '생년월일': '생년월일', '생일': '생년월일', '출생일': '생년월일', 
+    '생년': '생년월일', '생년월': '생년월일',
+    
+    # 자택주소 관련
+    '주소': '자택주소', '자택주소': '자택주소', '집주소': '자택주소', 
+    '거주지': '자택주소', '거주지주소': '자택주소', '현주소': '자택주소',
+    '주소지': '자택주소', '거주주소': '자택주소', '자택': '자택주소',
+    
+    # 회사주소 관련
+    '회사주소': '회사주소', '직장주소': '회사주소', '사업장주소': '회사주소', 
+    '사업장': '회사주소', '회사': '회사주소', '소재지': '회사주소',
+    '사업장소재지': '회사주소', '농장주소': '회사주소',
+    
+    # 직업 관련
+    '직업': '직업', '직종': '직업', '직책': '직업', '소속': '직업',
+    '업종': '직업', '업체명': '직업', '상호': '직업',
+    
+    # 당원여부 관련
+    '당원여부': '당원여부', '당원': '당원여부', '당적': '당원여부',
+    '정당': '당원여부', '당원유무': '당원여부',
+    
+    # 비고 관련
+    '비고': '비고', '메모': '비고', '참고': '비고', '특이사항': '비고', 
+    '비고사항': '비고', '기타': '비고', '참고사항': '비고', '메모사항': '비고'
+}
+
+# 통합파일의 표준 컬럼 순서
+STANDARD_COLUMNS = [
+    '고유번호', '이름', '전화번호', '생년월일', '지역구',
+    '대분류', '소분류', '자택주소', '회사주소', '직업',
+    '당원여부', '비고'
+]
+
+
+class DebugLogger:
+    """디버깅용 로거 클래스"""
+    
+    def __init__(self, debug_mode=True):
+        self.debug_mode = debug_mode
+        self.indent_level = 0
+    
+    def indent(self):
+        return "  " * self.indent_level
+    
+    def debug(self, message, level=0):
+        """디버그 모드일 때만 출력"""
+        if self.debug_mode:
+            print(f"{self.indent()}🔍 [DEBUG] {message}")
+    
+    def info(self, message):
+        """일반 정보 출력"""
+        print(f"{self.indent()}{message}")
+    
+    def success(self, message):
+        """성공 메시지"""
+        print(f"{self.indent()}✅ {message}")
+    
+    def warning(self, message):
+        """경고 메시지"""
+        print(f"{self.indent()}⚠️  {message}")
+    
+    def error(self, message):
+        """에러 메시지"""
+        print(f"{self.indent()}❌ {message}")
+    
+    def skip(self, message):
+        """건너뛰기 메시지"""
+        print(f"{self.indent()}⏭️  {message}")
+
+
+class VoterDatabaseIntegrator:
+    """유권자 데이터베이스 통합 클래스"""
+    
+    def __init__(self, debug_mode=DEBUG_MODE):
+        self.debug = DebugLogger(debug_mode)
+        self.debug_mode = debug_mode
+        self.setup_logging()
+        self.stats = {
+            'files_processed': 0,
+            'files_failed': 0,
+            'files_skipped': 0,
+            'files_already_processed': 0,
+            'total_records_read': 0,
+            'duplicates_merged': 0,
+            'errors': [],
+            'initial_count': 0,
+            'file_details': [],
+            'skipped_files': []
+        }
+        self.processed_files = self.load_processed_files()
+        
+    def setup_logging(self):
+        """로그 설정"""
+        os.makedirs(LOG_FOLDER, exist_ok=True)
+        log_filename = datetime.now().strftime("integration_%Y%m%d_%H%M%S.log")
+        log_path = os.path.join(LOG_FOLDER, log_filename)
+        
+        logging.basicConfig(
+            level=logging.DEBUG if self.debug_mode else logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            handlers=[
+                logging.FileHandler(log_path, encoding='utf-8'),
+                logging.StreamHandler()
+            ]
+        )
+        self.logger = logging.getLogger(__name__)
+    
+    def load_processed_files(self):
+        """처리된 파일 목록 로드"""
+        if os.path.exists(PROCESSED_FILES_LOG):
+            try:
+                with open(PROCESSED_FILES_LOG, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    self.debug.debug(f"기존 처리 기록 로드: {len(data)}개 파일")
+                    return data
+            except Exception as e:
+                self.debug.warning(f"처리 기록 로드 실패: {e}")
+                return {}
+        return {}
+    
+    def save_processed_files(self):
+        """처리된 파일 목록 저장"""
+        os.makedirs(LOG_FOLDER, exist_ok=True)
+        with open(PROCESSED_FILES_LOG, 'w', encoding='utf-8') as f:
+            json.dump(self.processed_files, f, ensure_ascii=False, indent=2)
+        self.debug.debug(f"처리 기록 저장: {len(self.processed_files)}개 파일")
+    
+    def get_file_hash(self, file_path):
+        """파일의 고유 식별자 생성 (파일명 + 크기 + 수정시간 + 내용 해시)"""
+        filename = os.path.basename(file_path)
+        try:
+            file_stat = os.stat(file_path)
+            file_size = file_stat.st_size
+            mtime = file_stat.st_mtime
+            
+            # 파일 내용의 일부를 해시로 만들어 더 정확한 식별
+            with open(file_path, 'rb') as f:
+                # 처음 1MB만 읽어서 해시 생성 (대용량 파일 대비)
+                content_hash = hashlib.md5(f.read(1024 * 1024)).hexdigest()[:8]
+            
+            return f"{filename}|{file_size}|{mtime}|{content_hash}"
+        except Exception as e:
+            self.debug.debug(f"파일 해시 생성 실패: {e}")
+            return filename
+    
+    def is_file_processed(self, file_path):
+        """파일이 이미 처리되었는지 확인"""
+        file_hash = self.get_file_hash(file_path)
+        filename = os.path.basename(file_path)
+        
+        # 1. 정확한 해시 매칭
+        if file_hash in self.processed_files:
+            self.debug.debug(f"정확한 해시 매칭: {filename}")
+            return True, "동일한 파일이 이미 처리됨"
+        
+        # 2. 파일명으로도 체크 (파일 내용이 같으면 중복으로 처리)
+        for stored_hash, info in self.processed_files.items():
+            if info.get('filename') == filename:
+                # 파일명이 같으면 내용 비교
+                stored_parts = stored_hash.split('|')
+                current_parts = file_hash.split('|')
+                
+                if len(stored_parts) >= 4 and len(current_parts) >= 4:
+                    # 내용 해시가 같으면 동일 파일
+                    if stored_parts[3] == current_parts[3]:
+                        self.debug.debug(f"내용 해시 매칭: {filename}")
+                        return True, "동일한 내용의 파일이 이미 처리됨"
+                    else:
+                        # 내용이 다르면 수정된 파일 - 처리 필요
+                        self.debug.debug(f"파일 수정됨: {filename}")
+                        return False, None
+        
+        return False, None
+    
+    def mark_file_processed(self, file_path, record_count, column_info=None):
+        """파일을 처리됨으로 표시"""
+        file_hash = self.get_file_hash(file_path)
+        self.processed_files[file_hash] = {
+            'filename': os.path.basename(file_path),
+            'full_path': file_path,
+            'processed_at': datetime.now().isoformat(),
+            'record_count': record_count,
+            'column_info': column_info or {}
+        }
+        
+    def backup_master_file(self):
+        """기존 통합파일 백업"""
+        if os.path.exists(MASTER_FILE_PATH):
+            os.makedirs(BACKUP_FOLDER, exist_ok=True)
+            backup_name = datetime.now().strftime("backup_%Y%m%d_%H%M%S.xlsx")
+            backup_path = os.path.join(BACKUP_FOLDER, backup_name)
+            shutil.copy2(MASTER_FILE_PATH, backup_path)
+            self.debug.success(f"백업 생성: {backup_path}")
+            
+    def format_phone_number(self, phone):
+        """전화번호 형식 통일"""
+        if pd.isna(phone) or phone == '':
+            return None
+        
+        phone_str = str(phone).strip()
+        phone_str = phone_str.lstrip("'")
+        phone_str = re.sub(r'[^0-9]', '', phone_str)
+        
+        if len(phone_str) == 11 and phone_str.startswith('010'):
+            return f"{phone_str[:3]}-{phone_str[3:7]}-{phone_str[7:]}"
+        elif len(phone_str) == 10 and phone_str.startswith('10'):
+            return f"010-{phone_str[2:6]}-{phone_str[6:]}"
+        elif len(phone_str) >= 9:
+            return phone_str
+        
+        return phone
+    
+    def extract_subcategory(self, filename):
+        """⭐ 파일명에서 소분류 추출 - 개선된 버전"""
+        name = os.path.splitext(os.path.basename(filename))[0]
+        
+        # 날짜 패턴 제거 (다양한 형식 지원)
+        # 예: 24-09-24, 240924, 2024-09-24, 20240924
+        name = re.sub(r'^\d{2}[-_]?\d{2}[-_]?\d{2}[-_]?', '', name)  # 24-09-24 형식
+        name = re.sub(r'^\d{6}[-_]?', '', name)  # 240924 형식
+        name = re.sub(r'^\d{4}[-_]?\d{2}[-_]?\d{2}[-_]?', '', name)  # 2024-09-24 형식
+        name = re.sub(r'^\d{8}[-_]?', '', name)  # 20240924 형식
+        
+        # 연도 표시 제거
+        name = re.sub(r'\(\d{2,4}년?\)', '', name)
+        name = re.sub(r'\[\d{2,4}년?\]', '', name)
+        
+        # 특수문자 정리
+        name = name.replace('_', ' ')
+        name = re.sub(r'\s+', ' ', name)
+        name = name.strip(' -_')
+        
+        # ⭐ 지역명이 앞에 있으면 제거 (거창, 산청, 합천, 함양)
+        for district in VALID_DISTRICTS:
+            if name.startswith(district):
+                name = name[len(district):].strip(' -_')
+                break
+        
+        # ⭐ 빈 문자열이면 파일명 전체 사용
+        if not name:
+            name = os.path.splitext(os.path.basename(filename))[0]
+        
+        self.debug.debug(f"파일명: {filename} → 소분류: {name}")
+        return name
+    
+    def extract_district(self, address=None, filename=None):
+        """지역구 추출"""
+        if address and not pd.isna(address):
+            address_str = str(address)
+            for district in VALID_DISTRICTS:
+                if district in address_str:
+                    return district
+        
+        if filename:
+            for district in VALID_DISTRICTS:
+                if district in filename:
+                    return district
+        
+        return None
+    
+    def read_data_file(self, file_path):
+        """데이터 파일 읽기"""
+        ext = os.path.splitext(file_path)[1].lower()
+        
+        try:
+            if ext in ['.xlsx', '.xls']:
+                df = pd.read_excel(file_path)
+            elif ext == '.csv':
+                for encoding in ['utf-8', 'cp949', 'euc-kr', 'latin1']:
+                    try:
+                        df = pd.read_csv(file_path, encoding=encoding)
+                        break
+                    except:
+                        continue
+                else:
+                    raise Exception("CSV 파일 인코딩을 판별할 수 없습니다.")
+            else:
+                raise Exception(f"지원하지 않는 파일 형식: {ext}")
+            
+            self.debug.debug(f"파일 읽기 성공: {len(df)}행, {len(df.columns)}열")
+            return df
+            
+        except Exception as e:
+            self.logger.error(f"파일 읽기 실패 ({file_path}): {e}")
+            self.stats['errors'].append({
+                'file': os.path.basename(file_path),
+                'error': str(e),
+                'timestamp': datetime.now().isoformat()
+            })
+            return None
+    
+    def map_columns(self, df, filename):
+        """⭐ 컬럼 매핑 수행 - 개선된 버전"""
+        original_columns = list(df.columns)
+        mapped_info = {}
+        unmapped_columns = []
+        
+        if self.debug_mode:
+            self.debug.debug(f"원본 컬럼: {original_columns}")
+        
+        for col in original_columns:
+            # ⭐ 컬럼명 정리 (공백, 특수문자 제거)
+            col_clean = str(col).strip()
+            
+            # ⭐ 직접 비교 (대소문자 구분 없이)
+            matched = False
+            for map_key, standard_col in COLUMN_MAPPING.items():
+                # 1. 정확한 매칭 (대소문자 무시)
+                if col_clean.lower() == map_key.lower():
+                    mapped_info[col] = standard_col
+                    matched = True
+                    if self.debug_mode:
+                        self.debug.debug(f"  매핑: '{col}' → '{standard_col}'")
+                    break
+            
+            if not matched:
+                unmapped_columns.append(col)
+        
+        if self.debug_mode:
+            self.debug.debug(f"매핑된 컬럼 수: {len(mapped_info)}")
+            if unmapped_columns:
+                self.debug.debug(f"매핑 안된 컬럼: {unmapped_columns}")
+        
+        return mapped_info, unmapped_columns
+    
+    def process_single_file(self, file_path):
+        """개별 파일 처리"""
+        filename = os.path.basename(file_path)
+        
+        # 임시 파일 제외
+        if filename.startswith('~') or filename.startswith('~$'):
+            self.debug.skip(f"임시 파일 건너뜀: {filename}")
+            return pd.DataFrame()
+        
+        # ⭐ 이미 처리된 파일인지 확인
+        is_processed, reason = self.is_file_processed(file_path)
+        if is_processed:
+            self.debug.skip(f"이미 처리한 파일입니다: {filename}")
+            if self.debug_mode:
+                self.debug.debug(f"사유: {reason}")
+            
+            self.stats['files_already_processed'] += 1
+            self.stats['skipped_files'].append({
+                'filename': filename,
+                'reason': reason,
+                'timestamp': datetime.now().isoformat()
+            })
+            return pd.DataFrame()
+        
+        # 파일 읽기
+        df = self.read_data_file(file_path)
+        if df is None or df.empty:
+            self.stats['files_failed'] += 1
+            self.debug.error(f"파일 읽기 실패 또는 빈 파일: {filename}")
+            return pd.DataFrame()
+        
+        raw_count = len(df)
+        
+        # ⭐ 컬럼 매핑 및 디버깅
+        column_mapping_info, unmapped = self.map_columns(df, filename)
+        
+        # 소분류 추출
+        subcategory = self.extract_subcategory(filename)
+        file_district = self.extract_district(filename=filename)
+        
+        processed_records = []
+        
+        for _, row in df.iterrows():
+            # 빈 레코드 초기화 (모든 컬럼을 None으로)
+            record = {col: None for col in STANDARD_COLUMNS}
+            record['소분류'] = subcategory
+            
+            # ⭐ 매핑된 컬럼에서 데이터 추출
+            for original_col, standard_col in column_mapping_info.items():
+                value = row.get(original_col)
+                if pd.notna(value) and str(value).strip():
+                    record[standard_col] = value
+                    
+                    # ⭐ 디버깅: 자택주소 추출 확인
+                    if standard_col == '자택주소' and self.debug_mode:
+                        self.debug.debug(f"  자택주소 추출: '{original_col}' = '{value}'")
+            
+            # 전화번호 포맷팅
+            if record['전화번호']:
+                record['전화번호'] = self.format_phone_number(record['전화번호'])
+            
+            # 지역구 추출
+            if not record['지역구']:
+                record['지역구'] = self.extract_district(
+                    address=record['자택주소'],
+                    filename=filename
+                ) or file_district
+            
+            # 이름이 있는 경우만 추가
+            if record['이름']:
+                processed_records.append(record)
+        
+        processed_count = len(processed_records)
+        
+        # 파일별 상세 정보 저장
+        file_info = {
+            'filename': filename,
+            'raw_rows': raw_count,
+            'processed_rows': processed_count,
+            'subcategory': subcategory,
+            'mapped_columns': list(column_mapping_info.values()),
+            'unmapped_columns': unmapped
+        }
+        self.stats['file_details'].append(file_info)
+        
+        # 처리 결과 출력
+        self.debug.info(f"📄 {filename[:50]:50} | 원본: {raw_count:3}행 → 처리: {processed_count:3}명 ({subcategory})")
+        
+        if self.debug_mode and unmapped:
+            self.debug.debug(f"   └─ 매핑 안된 컬럼: {unmapped[:5]}{'...' if len(unmapped) > 5 else ''}")
+        
+        self.stats['files_processed'] += 1
+        self.stats['total_records_read'] += processed_count
+        
+        # ⭐ 처리 완료 표시 (컬럼 정보 포함)
+        self.mark_file_processed(file_path, processed_count, {
+            'mapped': list(column_mapping_info.values()),
+            'unmapped': unmapped
+        })
+        
+        return pd.DataFrame(processed_records)
+    
+    def merge_duplicates_keep_categories(self, df):
+        """중복 병합 - 소분류를 결합 (중복 제거)"""
+        if df.empty:
+            return df
+        
+        self.debug.info("중복 병합 중 (소분류 통합)...")
+        
+        before_count = len(df)
+        
+        def create_key(row):
+            phone = str(row['전화번호']).strip() if pd.notna(row['전화번호']) else ''
+            name = str(row['이름']).strip() if pd.notna(row['이름']) else ''
+            
+            if phone:
+                return f"PHONE_{phone}"
+            elif name:
+                return f"NAME_{name}"
+            else:
+                return None
+        
+        df['merge_key'] = df.apply(create_key, axis=1)
+        df = df[df['merge_key'].notna()].copy()
+        
+        # ⭐ grouped를 먼저 정의
+        merged_records = []
+        grouped = df.groupby('merge_key')
+
+        after_count = len(grouped)
+        removed_count = before_count - after_count
+    
+        self.debug.info(f"  📊 중복 병합 결과:")
+        self.debug.info(f"    • 원래 데이터 개수: {before_count:,}개")
+        self.debug.info(f"    • 중복으로 제거된 개수: {removed_count:,}개")
+        self.debug.info(f"    • 통합 파일에 업로드될 개수: {after_count:,}개")
+        
+        for key, group in grouped:
+            if len(group) == 1:
+                record = group.iloc[0].to_dict()
+            else:
+                record = group.iloc[0].to_dict()
+                
+                # 소분류 병합 (중복 제거)
+                subcategories = []
+                for subcat in group['소분류'].dropna():
+                    subcat_str = str(subcat).strip()
+                    if ';' in subcat_str:
+                        for sub in subcat_str.split(';'):
+                            sub_clean = sub.strip()
+                            if sub_clean and sub_clean not in subcategories:
+                                subcategories.append(sub_clean)
+                    else:
+                        if subcat_str and subcat_str not in subcategories:
+                            subcategories.append(subcat_str)
+                
+                if subcategories:
+                    record['소분류'] = '; '.join(subcategories)
+                
+                # 다른 필드는 첫 번째 비어있지 않은 값 사용
+                for col in ['고유번호', '생년월일', '지역구', '대분류', 
+                           '자택주소', '회사주소', '직업', '당원여부']:
+                    if pd.isna(record.get(col)) or not str(record.get(col, '')).strip():
+                        for val in group[col].dropna():
+                            if val and str(val).strip():
+                                record[col] = val
+                                break
+                
+                # 비고 병합 (중복 제거)
+                remarks = []
+                for remark in group['비고'].dropna():
+                    remark_str = str(remark).strip()
+                    if ';' in remark_str:
+                        for rem in remark_str.split(';'):
+                            rem_clean = rem.strip()
+                            if rem_clean and rem_clean not in remarks:
+                                remarks.append(rem_clean)
+                    else:
+                        if remark_str and remark_str not in remarks:
+                            remarks.append(remark_str)
+                if remarks:
+                    record['비고'] = '; '.join(remarks)
+                
+                self.stats['duplicates_merged'] += len(group) - 1
+            
+            if 'merge_key' in record:
+                del record['merge_key']
+            
+            merged_records.append(record)
+        
+        result_df = pd.DataFrame(merged_records)
+        after_count = len(result_df)
+        
+        self.debug.info(f"    • 병합 후 최종: {after_count:,}명")
+        self.debug.info(f"    • 병합된 중복: {self.stats['duplicates_merged']:,}건")
+        
+        return result_df
+    
+    def assign_unique_ids(self, df):
+        """고유번호 할당"""
+        for idx, row in df.iterrows():
+            if pd.isna(row.get('고유번호')) or not str(row.get('고유번호', '')).strip():
+                df.at[idx, '고유번호'] = f"SB{idx+1:06d}"
+        return df
+    
+    def get_excel_files(self, directory):
+        """디렉토리에서 엑셀 파일 목록 가져오기"""
+        excel_files = []
+        for root, dirs, files in os.walk(directory):
+            for file in files:
+                if file.startswith('~') or file.startswith('~$'):
+                    continue
+                
+                if file.endswith(('.xlsx', '.xls', '.csv')):
+                    file_path = os.path.join(root, file)
+                    excel_files.append(file_path)
+        
+        self.debug.debug(f"총 {len(excel_files)}개 파일 발견")
+        return excel_files
+    
+    def print_summary(self, final_df, elapsed_time):
+        """최종 요약 출력"""
+        print("\n" + "=" * 100)
+        print(" ✅ 처리 완료!")
+        print("=" * 100)
+        
+        print(f"\n  ⏱️  처리 시간: {elapsed_time}")
+        
+        print(f"\n  📊 파일 처리 통계:")
+        print(f"    • 새로 처리된 파일: {self.stats['files_processed']}개")
+        print(f"    • 이미 처리된 파일 (건너뜀): {self.stats['files_already_processed']}개")
+        print(f"    • 실패한 파일: {self.stats['files_failed']}개")
+        
+        if self.stats['skipped_files']:
+            print(f"\n  ⏭️  건너뛴 파일 목록:")
+            for skip_info in self.stats['skipped_files'][:10]:
+                print(f"    • {skip_info['filename']}")
+            if len(self.stats['skipped_files']) > 10:
+                print(f"    • ... 외 {len(self.stats['skipped_files']) - 10}개")
+        
+        actual_added = len(final_df) - self.stats['initial_count']
+        
+        print(f"\n  📈 데이터 통계:")
+        print(f"    • 기존 레코드: {self.stats['initial_count']:,}명")
+        print(f"    • 새로 읽은 레코드: {self.stats['total_records_read']:,}명")
+        print(f"    • 중복 병합: {self.stats['duplicates_merged']:,}건")
+        print(f"    • 실제 추가된 인원: {actual_added:,}명")
+        print(f"    • 최종 통합 인원: {len(final_df):,}명")
+        
+        print(f"\n  📍 지역구별 분포:")
+        district_counts = final_df['지역구'].value_counts()
+        for district, count in district_counts.items():
+            if pd.notna(district):
+                print(f"    • {district}: {count:,}명")
+        
+        # 소분류별 통계
+        print(f"\n  🏷️  소분류 현황 (상위 10개):")
+        all_subcats = []
+        for subcats in final_df['소분류'].dropna():
+            for subcat in str(subcats).split(';'):
+                subcat = subcat.strip()
+                if subcat:
+                    all_subcats.append(subcat)
+        
+        subcat_counts = Counter(all_subcats)
+        for subcat, count in subcat_counts.most_common(10):
+            print(f"    • {subcat}: {count:,}명")
+    
+    def run(self):
+        """메인 실행 함수"""
+        print("=" * 100)
+        print(" 신성범의원실 통합데이터파일 자동화 업데이트 v2.1")
+        print(" (자택주소 매핑 수정 + 소분류 추출 개선)")
+        print("=" * 100)
+        
+        if self.debug_mode:
+            print(f"\n  🔍 디버깅 모드: 활성화")
+        
+        start_time = datetime.now()
+        
+        # 처리된 파일 정보 표시
+        if self.processed_files:
+            print(f"\n  📋 이전에 처리된 파일: {len(self.processed_files)}개")
+            print(f"  💡 이미 처리된 파일은 자동으로 건너뜁니다.")
+            
+            if self.debug_mode:
+                print(f"\n  🔍 처리된 파일 목록 (최근 5개):")
+                recent_files = sorted(
+                    self.processed_files.items(), 
+                    key=lambda x: x[1].get('processed_at', ''), 
+                    reverse=True
+                )[:5]
+                for _, info in recent_files:
+                    print(f"    • {info['filename']} ({info['record_count']}명, {info['processed_at'][:10]})")
+        
+        self.backup_master_file()
+        
+        # 기존 통합파일 로드
+        if os.path.exists(MASTER_FILE_PATH):
+            self.debug.info(f"\n  📁 기존 통합파일 로드: {MASTER_FILE_PATH}")
+            master_df = pd.read_excel(MASTER_FILE_PATH, engine='openpyxl')
+            self.stats['initial_count'] = len(master_df)
+            self.debug.info(f"  📊 기존 레코드: {self.stats['initial_count']:,}명")
+        else:
+            self.debug.info("\n  📁 새 통합파일 생성")
+            master_df = pd.DataFrame(columns=STANDARD_COLUMNS)
+            self.stats['initial_count'] = 0
+        
+        # 데이터 파일 목록
+        data_files = self.get_excel_files(DATA_FILES_PATH)
+        total_files = len(data_files)
+        
+        if total_files == 0:
+            self.debug.error(f"처리할 파일이 없습니다: {DATA_FILES_PATH}")
+            return
+        
+        print(f"\n  📂 발견된 파일: {total_files}개")
+        print(f"\n{'='*100}")
+        print(f"  파일별 처리 현황:")
+        print(f"{'='*100}")
+        
+        all_new_data = []
+        
+        for i, file_path in enumerate(data_files, 1):
+            print(f"  [{i:3}/{total_files}] ", end="")
+            df = self.process_single_file(file_path)
+            if not df.empty:
+                all_new_data.append(df)
+        
+        print(f"\n{'='*100}")
+        
+        if all_new_data:
+            self.debug.info("\n데이터 결합 중...")
+            new_data_df = pd.concat(all_new_data, ignore_index=True)
+            
+            print(f"\n  📊 데이터 통합:")
+            print(f"    • 기존 레코드: {len(master_df):,}명")
+            print(f"    • 새로 읽은 레코드: {len(new_data_df):,}명")
+            
+            combined_df = pd.concat([master_df, new_data_df], ignore_index=True)
+            print(f"    • 결합 후 총: {len(combined_df):,}명")
+            
+            final_df = self.merge_duplicates_keep_categories(combined_df)
+            final_df = self.assign_unique_ids(final_df)
+            
+            # 결과 저장
+            try:
+                final_df.to_excel(OUTPUT_FILE_PATH, index=False, engine='openpyxl')
+                output_path = OUTPUT_FILE_PATH
+            except PermissionError:
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                output_path = OUTPUT_FILE_PATH.replace('.xlsx', f'_{timestamp}.xlsx')
+                final_df.to_excel(output_path, index=False, engine='openpyxl')
+                self.debug.warning(f"원본 파일이 열려있어 다른 이름으로 저장: {output_path}")
+            
+            # 처리된 파일 기록 저장
+            self.save_processed_files()
+            
+            elapsed_time = datetime.now() - start_time
+            self.print_summary(final_df, elapsed_time)
+            
+            # 상세 로그 저장
+            detail_file = os.path.join(LOG_FOLDER, f"file_details_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+            with open(detail_file, 'w', encoding='utf-8') as f:
+                json.dump({
+                    'file_details': self.stats['file_details'],
+                    'skipped_files': self.stats['skipped_files'],
+                    'errors': self.stats['errors']
+                }, f, ensure_ascii=False, indent=2)
+            print(f"\n  📝 상세 로그: {detail_file}")
+            
+            print(f"\n  ✅ 저장 위치: {output_path}")
+            print("=" * 100)
+            
+        elif self.stats['files_already_processed'] > 0:
+            # 모든 파일이 이미 처리된 경우
+            print("\n" + "=" * 100)
+            print(" ⏭️  모든 파일이 이미 처리되었습니다!")
+            print("=" * 100)
+            print(f"\n  • 이미 처리된 파일: {self.stats['files_already_processed']}개")
+            print(f"  • 새로운 파일: 0개")
+            print(f"\n  💡 새로운 데이터 파일을 추가하거나,")
+            print(f"     처리 기록을 초기화하려면 다음 파일을 삭제하세요:")
+            print(f"     {PROCESSED_FILES_LOG}")
+            print("=" * 100)
+            
+            # 처리 기록 저장
+            self.save_processed_files()
+        else:
+            self.debug.error("처리된 데이터가 없습니다.")
+
+
+def reset_processed_files():
+    """처리된 파일 기록 초기화"""
+    if os.path.exists(PROCESSED_FILES_LOG):
+        os.remove(PROCESSED_FILES_LOG)
+        print(f"✅ 처리 기록이 초기화되었습니다: {PROCESSED_FILES_LOG}")
+    else:
+        print(f"ℹ️ 초기화할 처리 기록이 없습니다.")
+
+
+def main():
+    """메인 함수"""
+    import sys
+    
+    # 명령줄 인자 처리
+    if len(sys.argv) > 1:
+        if sys.argv[1] == '--reset':
+            reset_processed_files()
+            return
+        elif sys.argv[1] == '--debug':
+            global DEBUG_MODE
+            DEBUG_MODE = True
+        elif sys.argv[1] == '--help':
+            print("사용법:")
+            print("  python script.py          - 통합 실행")
+            print("  python script.py --debug  - 디버깅 모드로 실행")
+            print("  python script.py --reset  - 처리 기록 초기화")
+            return
+    
+    try:
+        integrator = VoterDatabaseIntegrator(debug_mode=DEBUG_MODE)
+        integrator.run()
+    except Exception as e:
+        print(f"\n❌ 오류 발생: {e}")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
